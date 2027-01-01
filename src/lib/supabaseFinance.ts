@@ -8,7 +8,7 @@ import {
   UserSettings,
 } from '../types/finance';
 
-const AVATAR_BUCKET = 'sma-avatars';
+const AVATAR_BUCKETS = ['sma-avatars', 'study-files'];
 
 function makeFileId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -17,12 +17,50 @@ function makeFileId(): string {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function extractAvatarPath(url?: string): string {
-  if (!url) return '';
-  const marker = `/storage/v1/object/public/${AVATAR_BUCKET}/`;
-  const idx = url.indexOf(marker);
-  if (idx === -1) return '';
-  return decodeURIComponent(url.slice(idx + marker.length).split('?')[0]);
+function extractBucketAndPath(url?: string): { bucket: string; path: string } | null {
+  if (!url) return null;
+  for (const bucket of AVATAR_BUCKETS) {
+    const marker = `/storage/v1/object/public/${bucket}/`;
+    const idx = url.indexOf(marker);
+    if (idx !== -1) {
+      return {
+        bucket,
+        path: decodeURIComponent(url.slice(idx + marker.length).split('?')[0]),
+      };
+    }
+  }
+  return null;
+}
+
+async function compressImageToDataUrl(file: File): Promise<string> {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image file.'));
+    reader.readAsDataURL(file);
+  });
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = rawUrl;
+    });
+    const maxDim = 256;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, w, h);
+      return canvas.toDataURL('image/jpeg', 0.85);
+    }
+  } catch {}
+  return rawUrl;
 }
 
 export async function loadFinanceWorkspaceSupabase(
@@ -184,32 +222,37 @@ export async function uploadAvatarSupabase(userId: string, file: File, prevUrl?:
   if (!supabase) throw new Error('Supabase is not configured.');
   const extMatch = file.name.match(/\.([a-zA-Z0-9]+)$/);
   const ext = extMatch ? extMatch[1].toLowerCase() : 'png';
-  const path = `${userId}/avatar-${makeFileId()}.${ext}`;
 
-  const { error } = await supabase.storage
-    .from(AVATAR_BUCKET)
-    .upload(path, file, {
-      contentType: file.type || 'image/png',
-      upsert: true,
-    });
-  if (error) {
-    throw new Error(error.message || 'Failed to upload profile photo.');
+  for (const bucket of AVATAR_BUCKETS) {
+    const path =
+      bucket === 'sma-avatars'
+        ? `${userId}/avatar-${makeFileId()}.${ext}`
+        : `${userId}/sma-avatars/avatar-${makeFileId()}.${ext}`;
+
+    const { error } = await supabase.storage
+      .from(bucket)
+      .upload(path, file, {
+        contentType: file.type || 'image/png',
+        upsert: true,
+      });
+
+    if (!error) {
+      await deleteAvatarSupabase(prevUrl);
+      const { data } = supabase.storage.from(bucket).getPublicUrl(path);
+      return data.publicUrl;
+    }
   }
 
-  const prevPath = extractAvatarPath(prevUrl);
-  if (prevPath) {
-    await supabase.storage.from(AVATAR_BUCKET).remove([prevPath]).catch(() => {});
-  }
-
-  const { data } = supabase.storage.from(AVATAR_BUCKET).getPublicUrl(path);
-  return data.publicUrl;
+  // Fallback to compressed inline image in sma_profiles.avatar_url if storage buckets are unavailable
+  await deleteAvatarSupabase(prevUrl);
+  return compressImageToDataUrl(file);
 }
 
 export async function deleteAvatarSupabase(prevUrl?: string) {
   if (!supabase || !prevUrl) return;
-  const path = extractAvatarPath(prevUrl);
-  if (path) {
-    await supabase.storage.from(AVATAR_BUCKET).remove([path]).catch(() => {});
+  const info = extractBucketAndPath(prevUrl);
+  if (info) {
+    await supabase.storage.from(info.bucket).remove([info.path]).catch(() => {});
   }
 }
 
